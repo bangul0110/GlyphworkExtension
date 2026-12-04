@@ -1,0 +1,1538 @@
+diff --git a/api/src/main/java/de/flyingfinger/glyphwork/api/Glyphwork.java b/api/src/main/java/de/flyingfinger/glyphwork/api/Glyphwork.java
+index a4cf32e..b5c95e8 100644
+--- a/api/src/main/java/de/flyingfinger/glyphwork/api/Glyphwork.java
++++ b/api/src/main/java/de/flyingfinger/glyphwork/api/Glyphwork.java
+@@ -60,7 +60,7 @@ public interface Glyphwork {
+      * Draws the player's open Glyphwork screen again, e.g. after another player changed what it
+      * shows (a move in a game, a new bid). History, state and pages stay, clicks on the old drawing
+      * still count. Nothing happens while the player is in a text prompt, a form or an inventory
+-     * (the screen is drawn fresh when they come back). Call it on the main thread.
++     * (the screen is drawn fresh when they come back). Call it on the player's owning thread.
+      *
+      * @return whether the screen was drawn again
+      */
+@@ -69,9 +69,9 @@ public interface Glyphwork {
+ 
+     /**
+      * {@link #redraw(Player)} for everyone who has the scene with this id open (shown, not only in
+-     * their back history), e.g. a lobby board. Call it on the main thread.
++     * their back history), e.g. a lobby board. Work for remote entities is scheduled on their owning threads.
+      *
+-     * @return how many screens were drawn again
++     * @return how many redraws were performed locally or accepted by remote entity schedulers
+      */
+     @org.jetbrains.annotations.ApiStatus.Experimental
+     int redraw(String sceneId);
+@@ -86,7 +86,7 @@ public interface Glyphwork {
+     /**
+      * Loads the skins of these players (names or UUIDs) for big heads ({@link Head},
+      * {@code headSize(16)} and more) ahead of time, so the first drawing already shows their faces
+-     * instead of the small stand-in head. Completes on the main thread when every lookup has ended,
++     * instead of the small stand-in head. Completes on the global region scheduler when every lookup has ended,
+      * also when a skin was not found; faces that are already there complete at once.
+      *
+      * <pre>{@code
+diff --git a/build.gradle b/build.gradle
+index ed0d5d4..371a745 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -17,6 +17,8 @@ compileJava.options.compilerArgs += ['-Xlint:deprecation']
+ 
+ repositories {
+     mavenCentral()
++    maven { url = 'https://maven.canvasmc.io/public' }
++    maven { url = 'https://libraries.minecraft.net/' }
+     maven {
+         name = 'papermc'
+         url = 'https://repo.papermc.io/repository/maven-public/'
+@@ -24,11 +26,11 @@ repositories {
+ }
+ 
+ dependencies {
+-    compileOnly 'io.papermc.paper:paper-api:26.1.2.build.74-stable'
++    compileOnly 'io.canvasmc.canvas:canvas-api:26.3.build.993-stable'
+     implementation project(':api')
+     testImplementation project(':example')
+ 
+-    testImplementation 'io.papermc.paper:paper-api:26.1.2.build.74-stable'
++    testImplementation 'io.canvasmc.canvas:canvas-api:26.3.build.993-stable'
+     testImplementation platform('org.junit:junit-bom:5.13.4')
+     testImplementation 'org.junit.jupiter:junit-jupiter'
+     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+diff --git a/src/main/java/de/flyingfinger/glyphwork/GlyphworkPlugin.java b/src/main/java/de/flyingfinger/glyphwork/GlyphworkPlugin.java
+index f92eeda..4055cf4 100644
+--- a/src/main/java/de/flyingfinger/glyphwork/GlyphworkPlugin.java
++++ b/src/main/java/de/flyingfinger/glyphwork/GlyphworkPlugin.java
+@@ -9,6 +9,7 @@ import de.flyingfinger.glyphwork.demo.Demo;
+ import de.flyingfinger.glyphwork.dialog.DialogFactory;
+ import de.flyingfinger.glyphwork.font.GlyphAllocator;
+ import de.flyingfinger.glyphwork.font.IconCatalog;
++import de.flyingfinger.glyphwork.core.PlayerTasks;
+ import de.flyingfinger.glyphwork.font.ShiftFonts;
+ import de.flyingfinger.glyphwork.font.Sheet;
+ import de.flyingfinger.glyphwork.font.VanillaText;
+@@ -47,20 +48,24 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+     private final VanillaText text = VanillaText.load();
+     private PackService packs;
+     private GlyphworkService service;
+-    private Settings settings;
+-    private String themeName = "";
++    private volatile Settings settings;
++    private volatile String themeName = "";
+     private @org.jspecify.annotations.Nullable SceneRenderer renderer;
+     private final Demo demo = new Demo();
+-    private Menus menus = new Menus();
++    private volatile Menus menus = new Menus();
+     private de.flyingfinger.glyphwork.menu.MenuTriggers triggers;
+     private MenuCommands menuCommands;
+     /** Picture sizes other plugins asked for (Glyphwork#imageSize); kept across reloads. */
+     private final List<de.flyingfinger.glyphwork.font.ImageCatalog.SizeRequest> apiSizes =
+         new java.util.concurrent.CopyOnWriteArrayList<>();
+-    private boolean sizeRebuildPending;
++    // Managed on the global scheduler. Only one asynchronous pack build may run at a time.
++    private boolean building;
++    private boolean sizesChanged;
++    private final java.util.ArrayDeque<CommandSender> reloads = new java.util.ArrayDeque<>();
+ 
+     /** Everything that depends on config + theme. */
+-    private record Build(Settings settings, int height, String themeName, SceneRenderer renderer, byte[] zip, String sha1) {
++    private record Build(Settings settings, int height, String themeName, SceneRenderer renderer, byte[] zip, String sha1,
++                         Menus menus, Messages messages, @org.jspecify.annotations.Nullable IconCatalog icons) {
+     }
+ 
+     /** Most rows the pack ever gets (each 256 px add about 160 KB). */
+@@ -86,8 +91,9 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+     public void onEnable() {
+         saveDefaultConfig();
+         packs = new PackService(this);
++        Build b;
+         try {
+-            Build b = build();
++            b = build();
+             packs.publish(b.settings(), b.zip(), b.sha1());
+             apply(b);
+             service = new GlyphworkService(this, b.renderer(), b.height(), b.settings().plainDialog(),
+@@ -109,8 +115,14 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+         service.onMenus(id -> {
+             Menus.Menu m = menus.get(id);
+             return m == null ? null : m.scene();
+-        }, (p, id) -> triggers.give(p, id, false));
+-        loadMenus();
++        }, (p, id) -> {
++            if (!org.bukkit.Bukkit.isOwnedByCurrentRegion(p)) {
++                throw new IllegalStateException("giveMenuItem requires the player's entity thread");
++            }
++            return triggers.give(p, id, false);
++        });
++        loadMenus(b.menus());
++        de.flyingfinger.glyphwork.menu.Sources.start(this);
+     }
+ 
+     /** The example menus, German and English (same layout). */
+@@ -138,8 +150,8 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+     private List<String> lastHints = List.of();
+ 
+     /** (Re)loads menus/*.yml and their commands; returns the problems found. */
+-    private List<String> loadMenus() {
+-        menus = Menus.load(getDataFolder().toPath().resolve("menus"));
++    private List<String> loadMenus(Menus loaded) {
++        menus = loaded;
+         for (String e : menus.errors()) {
+             getLogger().warning("Menu not loaded: " + e);
+         }
+@@ -184,6 +196,7 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+ 
+     @Override
+     public void onDisable() {
++        de.flyingfinger.glyphwork.menu.Sources.clear();
+         if (menuCommands != null) {
+             menuCommands.unregister();
+         }
+@@ -250,7 +263,6 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+         de.flyingfinger.glyphwork.font.Fonts fonts = de.flyingfinger.glyphwork.font.Fonts.load(
+             s.fonts(), getDataFolder().toPath(), text, getLogger());
+         fonts.write(pack);
+-        de.flyingfinger.glyphwork.render.FallbackRenderer.icons(icons);
+         Path imageDir = getDataFolder().toPath().resolve("images");
+         try {
+             Files.createDirectories(imageDir);
+@@ -265,8 +277,9 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+         } catch (IOException e) {
+             getLogger().warning("Could not export the language files: " + e);
+         }
++        Messages messages = Messages.load(langDir, s.language(), s.fallbackLanguage(), getLogger());
+         de.flyingfinger.glyphwork.pack.DialogWarning.write(pack, s.warningIcon(), s.warningIconHover(), images,
+-            Messages.load(langDir, s.language(), s.fallbackLanguage(), getLogger()), getLogger());
++            messages, getLogger());
+         if (images.size() > 0) {
+             getLogger().info(images.size() + " picture(s) from images/: " + String.join(", ", images.ids())
+                 + (images.sizes() > 0 ? " (+" + images.sizes() + " other size(s))" : ""));
+@@ -277,7 +290,7 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+         byte[] zip = pack.toZip();
+         SceneRenderer renderer = new SceneRenderer(text, theme, hit.glyph(), height, getLogger(), icons).fills(fills).images(images)
+             .bigHeads(squares, faces()).fonts(fonts::get);
+-        return new Build(s, height, theme.name(), renderer, zip, PackFiles.sha1(zip));
++        return new Build(s, height, theme.name(), renderer, zip, PackFiles.sha1(zip), forPack, messages, icons);
+     }
+ 
+     /** Adapts icons to the server's resource pack (icon-source-pack). */
+@@ -318,13 +331,8 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+         de.flyingfinger.glyphwork.menu.Feeds.configure(settings.feedCache(), settings.dateFormat(), getLogger());
+         de.flyingfinger.glyphwork.menu.Feeds.clear();
+         themeName = b.themeName();
+-        Path lang = getDataFolder().toPath().resolve("lang");
+-        try {
+-            Messages.export(lang);
+-        } catch (IOException e) {
+-            getLogger().warning("Could not export the language files: " + e);
+-        }
+-        Messages.activate(Messages.load(lang, settings.language(), settings.fallbackLanguage(), getLogger()));
++        Messages.activate(b.messages());
++        de.flyingfinger.glyphwork.render.FallbackRenderer.icons(b.icons());
+         // players.commands: false -> only admins see /glyphwork (also in tab completion and /help)
+         org.bukkit.command.PluginCommand cmd = getCommand("glyphwork");
+         if (cmd != null) {
+@@ -332,7 +340,7 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+             if (menuCommands != null) {
+                 menuCommands.updateCommands();
+             } else {
+-                getServer().getOnlinePlayers().forEach(Player::updateCommands);
++                getServer().getOnlinePlayers().forEach(player -> PlayerTasks.next(this, player, player::updateCommands));
+             }
+         }
+         getLogger().info("Theme '" + themeName + "', pack " + b.sha1() + " (" + b.zip().length / 1024 + " KB, height "
+@@ -370,73 +378,96 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+         }
+     }
+ 
+-    /**
+-     * A plugin asked for a picture size: the pack is built again one tick later (several requests
+-     * in one tick, e.g. from onEnable, give one build). Usually before anyone is online.
+-     */
+-    private void imageSizeAsked(de.flyingfinger.glyphwork.font.ImageCatalog.SizeRequest r) {
+-        if (apiSizes.contains(r)) {
+-            return;
+-        }
+-        apiSizes.add(r);
+-        if (sizeRebuildPending) {
++    private void imageSizeAsked(de.flyingfinger.glyphwork.font.ImageCatalog.SizeRequest size) {
++        getServer().getGlobalRegionScheduler().run(this, task -> {
++            if (!apiSizes.contains(size)) {
++                apiSizes.add(size);
++                sizesChanged = true;
++                startBuild();
++            }
++        });
++    }
++
++    private void reload(CommandSender sender) {
++        getServer().getGlobalRegionScheduler().run(this, task -> {
++            reloads.addLast(sender);
++            startBuild();
++        });
++    }
++
++    private void startBuild() {
++        if (building || (!sizesChanged && reloads.isEmpty())) {
+             return;
+         }
+-        sizeRebuildPending = true;
+-        getServer().getScheduler().runTask(this, () -> {
+-            sizeRebuildPending = false;
++        building = true;
++        CommandSender sender = reloads.pollFirst();
++        sizesChanged = false;
++        getServer().getAsyncScheduler().runNow(this, task -> {
+             try {
+-                Build b = build();
+-                boolean changed = packs.publish(b.settings(), b.zip(), b.sha1());
+-                apply(b);
+-                service.reconfigure(b.renderer(), b.height(), b.settings().plainDialog());
+-                service.clickSound(b.settings().clickSound());
+-                if (changed && settings.provided()) {
+-                    getLogger().warning("Picture sizes from plugins changed the pack: merge "
+-                        + getDataFolder().toPath().resolve("pack").resolve("glyphwork.zip") + " into your pack again");
+-                } else if (changed) {
+-                    packs.sendToAll();
++                if (sender != null) {
++                    reloadConfig();
++                }
++                Build build = build();
++                boolean changed = packs.publish(build.settings(), build.zip(), build.sha1());
++                if (isEnabled()) {
++                    getServer().getGlobalRegionScheduler().run(this, finish -> finishBuild(sender, build, changed));
++                }
++            } catch (IOException | RuntimeException error) {
++                getLogger().warning("Glyphwork pack build failed: " + error);
++                if (isEnabled()) {
++                    getServer().getGlobalRegionScheduler().run(this, finish -> {
++                        if (sender != null) {
++                            reply(sender, () -> sender.sendMessage(msg().get(sender, "reload.failed", "error",
++                                String.valueOf(error.getMessage()))));
++                        }
++                        building = false;
++                        startBuild();
++                    });
+                 }
+-            } catch (IOException | RuntimeException e) {
+-                getLogger().warning("Pack with the new picture sizes failed: " + e);
+             }
+         });
+     }
+ 
+-    /** /glyphwork reload: config, theme and pack; players get the new pack if it changed. */
+-    private void reload(CommandSender sender) {
+-        reloadConfig();
+-        de.flyingfinger.glyphwork.core.Bedrock.reset();
++    private void finishBuild(@org.jspecify.annotations.Nullable CommandSender sender, Build build, boolean changed) {
+         try {
+-            Build b = build();
+-            boolean changed = packs.publish(b.settings(), b.zip(), b.sha1());
+-            apply(b);
+-            service.reconfigure(b.renderer(), b.height(), b.settings().plainDialog());
+-            service.clickSound(b.settings().clickSound());
+-            List<String> menuErrors = loadMenus();
+-            sender.sendMessage(msg().get(sender, "reload.menus", "count", menus.all().size()));
+-            for (String e : menuErrors) {
+-                sender.sendMessage(Component.text("  " + e, NamedTextColor.RED));
++            apply(build);
++            service.reconfigure(build.renderer(), build.height(), build.settings().plainDialog());
++            service.clickSound(build.settings().clickSound());
++            List<String> errors = sender == null ? List.of() : loadMenus(build.menus());
++            if (sender != null) {
++                de.flyingfinger.glyphwork.core.Bedrock.reset();
+             }
+-            for (String h : lastHints) {
+-                sender.sendMessage(Component.text("  " + h, NamedTextColor.YELLOW));
++            boolean provided = build.settings().provided();
++            int sent = changed && !provided ? packs.sendToAll() : 0;
++            if (sender != null) {
++                List<String> hints = lastHints;
++                reply(sender, () -> {
++                    sender.sendMessage(msg().get(sender, "reload.menus", "count", build.menus().all().size()));
++                    errors.forEach(error -> sender.sendMessage(Component.text("  " + error, NamedTextColor.RED)));
++                    hints.forEach(hint -> sender.sendMessage(Component.text("  " + hint, NamedTextColor.YELLOW)));
++                    String key = !changed ? "reload.pack-same" : provided ? "reload.pack-provided" : "reload.pack-sent";
++                    sender.sendMessage(msg().get(sender, key, "theme", build.themeName(), "count", sent));
++                });
++            } else if (changed && provided) {
++                getLogger().warning("Picture sizes changed the provided Glyphwork pack. Merge glyphwork.zip again.");
+             }
+-            if (changed && settings.provided()) {
+-                sender.sendMessage(msg().get(sender, "reload.pack-provided", "theme", themeName));
+-            } else if (changed) {
+-                int n = packs.sendToAll();
+-                sender.sendMessage(msg().get(sender, "reload.pack-sent", "theme", themeName, "count", n));
+-            } else {
+-                sender.sendMessage(msg().get(sender, "reload.pack-same", "theme", themeName));
+-            }
+-        } catch (IOException | RuntimeException e) {
+-            getLogger().warning("Reload failed: " + e);
+-            sender.sendMessage(msg().get(sender, "reload.failed", "error", String.valueOf(e.getMessage())));
++        } finally {
++            building = false;
++            startBuild();
++        }
++    }
++
++    private void reply(CommandSender sender, Runnable message) {
++        if (sender instanceof Player player) {
++            PlayerTasks.run(this, player, message);
++        } else {
++            message.run();
+         }
+     }
+ 
+     @EventHandler
+     public void onJoin(PlayerJoinEvent event) {
++        de.flyingfinger.glyphwork.menu.Sources.capture(event.getPlayer());
+         packs.recordServerPack(event.getPlayer());
+         if (getServer().getResourcePack() != null && !getServer().getResourcePack().isBlank()) {
+             getLogger().info(event.getPlayer().getName() + " server pack (server.properties): "
+@@ -450,6 +481,7 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+ 
+     @EventHandler
+     public void onQuit(PlayerQuitEvent event) {
++        de.flyingfinger.glyphwork.menu.Sources.forget(event.getPlayer());
+         packs.forget(event.getPlayer());
+         service.forget(event.getPlayer());
+     }
+@@ -546,7 +578,7 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+                     } else if (menus.get(args[1]) == null) {
+                         sender.sendMessage(msg().get(sender, "menu.unknown", "id", args[1]));
+                     } else {
+-                        service.open(target, menus.get(args[1]).scene());
++                        PlayerTasks.run(this, target, () -> openMenu(target, args[1]));
+                     }
+                 }
+             }
+@@ -566,10 +598,14 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+                     sender.sendMessage(msg().get(sender, "player-not-found"));
+                 } else if (!withItems.contains(args[1].toLowerCase())) {
+                     sender.sendMessage(msg().get(sender, "item.none", "id", args[1]));
+-                } else if (triggers.give(target, args[1].toLowerCase(), true)) {
+-                    sender.sendMessage(msg().get(sender, "item.given", "id", args[1].toLowerCase(), "player", target.getName()));
+                 } else {
+-                    sender.sendMessage(msg().get(sender, "item.has", "player", target.getName()));
++                    String id = args[1].toLowerCase(java.util.Locale.ROOT);
++                    PlayerTasks.run(this, target, () -> {
++                        boolean given = triggers.give(target, id, true);
++                        String name = target.getName();
++                        reply(sender, () -> sender.sendMessage(msg().get(sender, given ? "item.given" : "item.has",
++                            "id", id, "player", name)));
++                    });
+                 }
+             }
+             case "reload" -> {
+@@ -623,7 +659,7 @@ public final class GlyphworkPlugin extends JavaPlugin implements Listener {
+         for (DisplayMode m : DisplayMode.values()) {
+             String label = (m == current ? "\u25b6 " : "") + displayName(player, m);
+             buttons.add(new DialogFactory.FallbackButton(Component.text(label), null,
+-                () -> getServer().getScheduler().runTask(this, () -> {
++                () -> PlayerTasks.next(this, player, () -> {
+                     setDisplay(player, m);
+                     player.closeDialog();
+                 })));
+diff --git a/src/main/java/de/flyingfinger/glyphwork/core/GlyphworkService.java b/src/main/java/de/flyingfinger/glyphwork/core/GlyphworkService.java
+index 748f4bf..ba3b24c 100644
+--- a/src/main/java/de/flyingfinger/glyphwork/core/GlyphworkService.java
++++ b/src/main/java/de/flyingfinger/glyphwork/core/GlyphworkService.java
+@@ -38,10 +38,11 @@ public final class GlyphworkService implements Glyphwork {
+     private final Predicate<Player> hasServerPack;
+     private final NamespacedKey displayKey;
+     private final FallbackRenderer fallbackRenderer;
+-    private final Map<UUID, Session> sessions = new HashMap<>();
+-    private volatile SceneRenderer renderer;
+-    private volatile int maxHeight;
+-    private volatile boolean fallback;
++    private final Map<UUID, Session> sessions = new java.util.concurrent.ConcurrentHashMap<>();
++    private record Rendering(SceneRenderer renderer, int maxHeight, boolean fallback) {
++    }
++
++    private volatile Rendering rendering;
+     /** click-sound of config.yml, for scenes without their own. */
+     private volatile net.kyori.adventure.sound.@org.jspecify.annotations.Nullable Sound clickSound;
+ 
+@@ -51,9 +52,7 @@ public final class GlyphworkService implements Glyphwork {
+         this.plugin = plugin;
+         this.sendPack = sendPack;
+         this.displayKey = new NamespacedKey(plugin, "display");
+-        this.renderer = renderer;
+-        this.maxHeight = maxHeight;
+-        this.fallback = fallback;
++        this.rendering = new Rendering(renderer, maxHeight, fallback);
+         this.hasPack = hasPack;
+         this.fallbackRenderer = new FallbackRenderer(plugin.getLogger());
+     }
+@@ -65,9 +64,7 @@ public final class GlyphworkService implements Glyphwork {
+ 
+     /** After /glyphwork reload: new theme/pack. Open screens keep their state. */
+     public void reconfigure(SceneRenderer renderer, int maxHeight, boolean fallback) {
+-        this.renderer = renderer;
+-        this.maxHeight = maxHeight;
+-        this.fallback = fallback;
++        this.rendering = new Rendering(renderer, maxHeight, fallback);
+     }
+ 
+     /** Per player: the screen history and per-scene state. */
+@@ -84,9 +81,10 @@ public final class GlyphworkService implements Glyphwork {
+         /** Show the plain fallback even with the pack (admin preview). */
+         boolean forceFallback;
+         /** A text prompt, form or link dialog of the scene is shown instead of it: no redraws. */
+-        boolean aside;
++        volatile boolean aside;
++        volatile @org.jspecify.annotations.Nullable Scene activeScene;
+         /** The pending redraw of a scene with refresh, or null. */
+-        org.bukkit.scheduler.@org.jspecify.annotations.Nullable BukkitTask refresh;
++        io.papermc.paper.threadedregions.scheduler.@org.jspecify.annotations.Nullable ScheduledTask refresh;
+ 
+         void stopRefresh() {
+             if (refresh != null) {
+@@ -118,6 +116,10 @@ public final class GlyphworkService implements Glyphwork {
+ 
+     /** Opens a scene; with {@code forceFallback} it shows the plain version (preview for admins). */
+     public void openAs(Player player, Scene scene, boolean forceFallback) {
++        PlayerTasks.run(plugin, player, () -> openOwned(player, scene, forceFallback));
++    }
++
++    private void openOwned(Player player, Scene scene, boolean forceFallback) {
+         Session s = session(player);
+         if (!s.stack.isEmpty()) {
+             closedHook(player, s, s.stack.peek(), de.flyingfinger.glyphwork.api.CloseReason.REPLACED);
+@@ -125,6 +127,7 @@ public final class GlyphworkService implements Glyphwork {
+         s.forceFallback = forceFallback;
+         s.stack.clear();
+         s.stack.push(scene);
++        s.activeScene = scene;
+         if (openedHook(player, s, scene)) {
+             show(player, s);
+         }
+@@ -160,10 +163,15 @@ public final class GlyphworkService implements Glyphwork {
+ 
+     @Override
+     public void close(Player player) {
++        PlayerTasks.run(plugin, player, () -> closeOwned(player));
++    }
++
++    private void closeOwned(Player player) {
+         Session s = sessions.get(player.getUniqueId());
+         if (s != null) {
+             Scene top = s.stack.peek();
+             s.stack.clear();
++            s.activeScene = null;
+             s.generation++;
+             s.stopRefresh();
+             closedHook(player, s, top, de.flyingfinger.glyphwork.api.CloseReason.CLOSED_BY_CODE);
+@@ -178,11 +186,14 @@ public final class GlyphworkService implements Glyphwork {
+ 
+     @Override
+     public int maxHeight() {
+-        return maxHeight;
++        return rendering.maxHeight();
+     }
+ 
+     @Override
+     public DisplayMode displayMode(Player player) {
++        if (!Bukkit.isOwnedByCurrentRegion(player)) {
++            throw new IllegalStateException("displayMode requires the player's entity thread");
++        }
+         String s = player.getPersistentDataContainer().get(displayKey, PersistentDataType.STRING);
+         if (s != null) {
+             try {
+@@ -196,6 +207,10 @@ public final class GlyphworkService implements Glyphwork {
+ 
+     @Override
+     public void displayMode(Player player, DisplayMode mode) {
++        PlayerTasks.run(plugin, player, () -> setDisplayMode(player, mode));
++    }
++
++    private void setDisplayMode(Player player, DisplayMode mode) {
+         if (mode == DisplayMode.FULL) {
+             player.getPersistentDataContainer().remove(displayKey);
+         } else {
+@@ -205,13 +220,13 @@ public final class GlyphworkService implements Glyphwork {
+ 
+     @Override
+     public void sendPack(Player player) {
+-        sendPack.accept(player);
++        PlayerTasks.run(plugin, player, () -> sendPack.accept(player));
+     }
+ 
+     @Override
+     public boolean redraw(Player player) {
+-        if (!Bukkit.isPrimaryThread()) {
+-            throw new IllegalStateException("redraw must be called on the main thread");
++        if (!Bukkit.isOwnedByCurrentRegion(player)) {
++            throw new IllegalStateException("redraw(Player) requires the player's entity thread");
+         }
+         Session s = sessions.get(player.getUniqueId());
+         if (s == null || s.stack.isEmpty() || s.aside || !player.isOnline() || inventoryOpen(player)) {
+@@ -223,18 +238,26 @@ public final class GlyphworkService implements Glyphwork {
+ 
+     @Override
+     public int redraw(String sceneId) {
+-        if (!Bukkit.isPrimaryThread()) {
+-            throw new IllegalStateException("redraw must be called on the main thread");
+-        }
+-        int n = 0;
+-        for (Session s : List.copyOf(sessions.values())) {
+-            Scene top = s.stack.peek();
+-            Player p = Bukkit.getPlayer(s.id);
+-            if (top != null && top.id().equals(sceneId) && p != null && redraw(p)) {
+-                n++;
++        int accepted = 0;
++        for (Session s : sessions.values()) {
++            Scene top = s.activeScene;
++            Player player = Bukkit.getPlayer(s.id);
++            if (top == null || !top.id().equals(sceneId) || s.aside || player == null) {
++                continue;
++            }
++            if (Bukkit.isOwnedByCurrentRegion(player)) {
++                if (sessions.get(s.id) == s && s.stack.peek() == top && redraw(player)) {
++                    accepted++;
++                }
++            } else if (PlayerTasks.next(plugin, player, () -> {
++                if (sessions.get(s.id) == s && s.stack.peek() == top) {
++                    redraw(player);
++                }
++            })) {
++                accepted++;
+             }
+         }
+-        return n;
++        return accepted;
+     }
+ 
+     /** Where {@link #preloadHeads} goes (the plugin's skin faces). */
+@@ -250,7 +273,7 @@ public final class GlyphworkService implements Glyphwork {
+         java.util.concurrent.CompletableFuture<@org.jspecify.annotations.Nullable Void> onMain = new java.util.concurrent.CompletableFuture<>();
+         preload.apply(java.util.List.of(players)).whenComplete((v, e) -> {
+             if (plugin.isEnabled()) {
+-                Bukkit.getScheduler().runTask(plugin, () -> onMain.complete(null));
++                Bukkit.getGlobalRegionScheduler().run(plugin, task -> onMain.complete(null));
+             } else {
+                 onMain.complete(null);
+             }
+@@ -261,7 +284,7 @@ public final class GlyphworkService implements Glyphwork {
+     @Override
+     public @org.jspecify.annotations.Nullable Scene openScene(Player player) {
+         Session s = sessions.get(player.getUniqueId());
+-        return s == null ? null : s.stack.peek();
++        return s == null ? null : s.activeScene;
+     }
+ 
+     /** Where {@link #imageSize} and {@link #imageScale} go (the plugin adds them to the pack). */
+@@ -339,6 +362,7 @@ public final class GlyphworkService implements Glyphwork {
+         s.stopRefresh();
+         s.aside = false;
+         Scene scene = s.stack.peek();
++        s.activeScene = scene;
+         if (scene == null) {
+             player.closeDialog();
+             return;
+@@ -355,20 +379,22 @@ public final class GlyphworkService implements Glyphwork {
+ 
+     private void showNow(Player player, Session s, Scene scene, int generation, ViewImpl view, boolean redraw) {
+         DisplayMode mode = displayMode(player);
+-        if (s.forceFallback || mode == DisplayMode.PLAIN || (fallback && !hasPack.test(player)) || Bedrock.is(player)) {
++        Rendering config = rendering;
++        if (s.forceFallback || mode == DisplayMode.PLAIN || (config.fallback() && !hasPack.test(player)) || Bedrock.is(player)) {
+             showFallback(player, s, generation, scene, view, redraw);
+             return;
+         }
++        SceneRenderer renderer = config.renderer();
+         LineBuilder line = renderer.render(scene, view, (name, action) -> callback(player, s, generation, scene, name, action),
+             mode != DisplayMode.NO_ICONS, hasServerPack.test(player));
+-        java.util.Set<String> missing = renderer.takeMissingFaces();
++        java.util.Set<String> missing = line.missingFaces();
+         if (!missing.isEmpty() && renderer.faces() != null) {
+             // big heads whose skin is still loading: draw again once one arrives (clicks stay valid)
+-            renderer.faces().whenLoaded(missing, () -> {
+-                if (player.isOnline() && s.generation == generation && s.stack.peek() == scene && !inventoryOpen(player)) {
++            renderer.faces().whenLoaded(missing, () -> PlayerTasks.next(plugin, player, () -> {
++                if (sessions.get(s.id) == s && player.isOnline() && s.generation == generation && s.stack.peek() == scene && !inventoryOpen(player)) {
+                     show(player, s, true);
+                 }
+-            });
++            }));
+         }
+         DialogFactory.show(player, DialogFactory.gui(scene.title().apply(view), line.build(scene.height()),
+             Math.max(scene.width(), line.width()), exitLabel(player, scene), () -> exited(player, s, generation),
+@@ -387,16 +413,16 @@ public final class GlyphworkService implements Glyphwork {
+         if (ticks == Long.MAX_VALUE) {
+             return;
+         }
+-        s.refresh = Bukkit.getScheduler().runTaskLater(plugin, () -> {
++        s.refresh = player.getScheduler().runDelayed(plugin, task -> {
+             s.refresh = null;
+-            if (!player.isOnline() || s.generation != generation || s.stack.peek() != scene) {
++            if (sessions.get(s.id) != s || !player.isOnline() || s.generation != generation || s.stack.peek() != scene) {
+                 return;
+             }
+             if (inventoryOpen(player)) {
+                 return;                             // another plugin opened an inventory over the menu: leave it alone
+             }
+             show(player, s, true);
+-        }, ticks);
++        }, null, ticks);
+     }
+ 
+     /**
+@@ -411,10 +437,11 @@ public final class GlyphworkService implements Glyphwork {
+ 
+     /** The player closed the dialog (exit button or ESC): forget the screen, stop redrawing. */
+     private void exited(Player player, Session s, int generation) {
+-        Bukkit.getScheduler().runTask(plugin, () -> {
+-            if (s.generation == generation) {
++        PlayerTasks.next(plugin, player, () -> {
++            if (sessions.get(s.id) == s && s.generation == generation) {
+                 Scene top = s.stack.peek();
+                 s.stack.clear();
++                s.activeScene = null;
+                 s.generation++;
+                 s.stopRefresh();
+                 closedHook(player, s, top, de.flyingfinger.glyphwork.api.CloseReason.PLAYER);
+@@ -516,7 +543,11 @@ public final class GlyphworkService implements Glyphwork {
+     }
+ 
+     private ClickEvent callback(Player player, Session s, int generation, Scene scene, String name, Consumer<Click> action) {
+-        return ClickEvent.callback(audience -> run(player, s, generation, name, action),
++        return ClickEvent.callback(audience -> {
++            if (audience == player) {
++                run(player, s, generation, name, action);
++            }
++        },
+             DialogFactory.callbackOptions(lifetime(scene)));
+     }
+ 
+@@ -526,7 +557,7 @@ public final class GlyphworkService implements Glyphwork {
+             : java.time.Duration.ofMillis(Math.max(60_000, scene.refresh().toMillis() * 3));
+     }
+ 
+-    /** Runs a click action on the main thread, unless the screen has been replaced meanwhile. */
++    /** Runs a click action on the player's entity thread, unless the screen has been replaced meanwhile. */
+     private void run(Player player, Session s, int generation, String name, Consumer<Click> action) {
+         run(player, s, generation, name, action, false);
+     }
+@@ -536,8 +567,8 @@ public final class GlyphworkService implements Glyphwork {
+      *               nothing new (a chat message only), the same screen is shown again
+      */
+     private void run(Player player, Session s, int generation, String name, Consumer<Click> action, boolean answer) {
+-        Bukkit.getScheduler().runTask(plugin, () -> {
+-            if (!player.isOnline() || s.generation != generation || s.stack.isEmpty()) {
++        PlayerTasks.next(plugin, player, () -> {
++            if (sessions.get(s.id) != s || !player.isOnline() || s.generation != generation || s.stack.isEmpty()) {
+                 return;
+             }
+             Scene clicked = s.stack.peek();
+@@ -710,8 +741,8 @@ public final class GlyphworkService implements Glyphwork {
+             int generation = ++session.generation;
+             session.stopRefresh();
+             session.aside = true;
+-            Runnable back = () -> Bukkit.getScheduler().runTask(plugin, () -> {
+-                if (player.isOnline() && session.generation == generation) {
++            Runnable back = () -> PlayerTasks.next(plugin, player, () -> {
++                if (sessions.get(session.id) == session && player.isOnline() && session.generation == generation) {
+                     show(player, session);
+                 }
+             });
+@@ -726,14 +757,14 @@ public final class GlyphworkService implements Glyphwork {
+             session.stopRefresh();                 // a refresh must not draw over the text field
+             session.aside = true;
+             Runnable back = () -> {
+-                if (player.isOnline() && session.generation == generation) {
++                if (sessions.get(session.id) == session && player.isOnline() && session.generation == generation) {
+                     show(player, session);
+                 }
+             };
+             DialogFactory.show(player, DialogFactory.prompt(title, initial,
+                 Messages.active().get(player, "dialog.ok"), Messages.active().get(player, "dialog.cancel"),
+-                text -> Bukkit.getScheduler().runTask(plugin, () -> {
+-                    if (session.generation != generation) {
++                text -> PlayerTasks.next(plugin, player, () -> {
++                    if (sessions.get(session.id) != session || session.generation != generation) {
+                         return;
+                     }
+                     try {
+@@ -743,7 +774,7 @@ public final class GlyphworkService implements Glyphwork {
+                     }
+                     back.run();
+                 }),
+-                () -> Bukkit.getScheduler().runTask(plugin, back)));
++                () -> PlayerTasks.next(plugin, player, back)));
+         }
+ 
+         @Override
+@@ -752,14 +783,14 @@ public final class GlyphworkService implements Glyphwork {
+             session.stopRefresh();
+             session.aside = true;
+             Runnable back = () -> {
+-                if (player.isOnline() && session.generation == generation) {
++                if (sessions.get(session.id) == session && player.isOnline() && session.generation == generation) {
+                     show(player, session);
+                 }
+             };
+             DialogFactory.show(player, DialogFactory.form(form,
+                 Messages.active().get(player, "dialog.ok"), Messages.active().get(player, "dialog.cancel"),
+-                values -> Bukkit.getScheduler().runTask(plugin, () -> {
+-                    if (session.generation != generation) {
++                values -> PlayerTasks.next(plugin, player, () -> {
++                    if (sessions.get(session.id) != session || session.generation != generation) {
+                         return;
+                     }
+                     try {
+@@ -769,7 +800,7 @@ public final class GlyphworkService implements Glyphwork {
+                     }
+                     back.run();
+                 }),
+-                () -> Bukkit.getScheduler().runTask(plugin, back)));
++                () -> PlayerTasks.next(plugin, player, back)));
+         }
+     }
+ }
+diff --git a/src/main/java/de/flyingfinger/glyphwork/core/PlayerTasks.java b/src/main/java/de/flyingfinger/glyphwork/core/PlayerTasks.java
+new file mode 100644
+index 0000000..e257af8
+--- /dev/null
++++ b/src/main/java/de/flyingfinger/glyphwork/core/PlayerTasks.java
+@@ -0,0 +1,23 @@
++package de.flyingfinger.glyphwork.core;
++
++import org.bukkit.Bukkit;
++import org.bukkit.entity.Player;
++import org.bukkit.plugin.Plugin;
++
++/** Work using a live player must follow the entity when it changes regions. */
++public final class PlayerTasks {
++    private PlayerTasks() {
++    }
++
++    public static void run(Plugin plugin, Player player, Runnable action) {
++        if (Bukkit.isOwnedByCurrentRegion(player)) {
++            action.run();
++        } else {
++            next(plugin, player, action);
++        }
++    }
++
++    public static boolean next(Plugin plugin, Player player, Runnable action) {
++        return player.getScheduler().run(plugin, task -> action.run(), null) != null;
++    }
++}
+diff --git a/src/main/java/de/flyingfinger/glyphwork/core/SkinFaces.java b/src/main/java/de/flyingfinger/glyphwork/core/SkinFaces.java
+index a32643b..a5c555b 100644
+--- a/src/main/java/de/flyingfinger/glyphwork/core/SkinFaces.java
++++ b/src/main/java/de/flyingfinger/glyphwork/core/SkinFaces.java
+@@ -41,10 +41,8 @@ public final class SkinFaces implements FaceSource {
+         .followRedirects(HttpClient.Redirect.NORMAL).build();
+     private final Map<String, int[]> faces = new ConcurrentHashMap<>();
+     private final Map<String, Long> failed = new ConcurrentHashMap<>();
+-    private final Set<String> loading = ConcurrentHashMap.newKeySet();
+-    private final Map<String, List<Runnable>> waiting = new ConcurrentHashMap<>();
+     /** Lookups that are running, completed when they end (with or without a face). */
+-    private final Map<String, CompletableFuture<Void>> pending = new ConcurrentHashMap<>();
++    private final Map<String, CompletableFuture<Boolean>> pending = new ConcurrentHashMap<>();
+ 
+     private java.nio.file.@Nullable Path cacheFile;
+     private long cacheMillis;
+@@ -59,7 +57,7 @@ public final class SkinFaces implements FaceSource {
+      * Keeps faces on disk for {@code ttl} (0: no disk cache; an existing file is deleted). Reads the
+      * faces of the file that are still fresh.
+      */
+-    public void diskCache(java.nio.file.Path file, Duration ttl) {
++    public synchronized void diskCache(java.nio.file.Path file, Duration ttl) {
+         cacheMillis = ttl.toMillis();
+         if (cacheMillis <= 0) {
+             cacheFile = null;
+@@ -165,14 +163,14 @@ public final class SkinFaces implements FaceSource {
+      * have ended (a name that failed a short while ago is not looked up again and counts as ended).
+      */
+     public CompletableFuture<Void> preload(java.util.Collection<String> who) {
+-        List<CompletableFuture<Void>> all = new ArrayList<>();
++        List<CompletableFuture<Boolean>> all = new ArrayList<>();
+         for (String w : who) {
+             if (w == null || w.isBlank()) {
+                 continue;
+             }
+             String key = FaceSource.key(w);
+             if (face(w) == null) {                  // starts the lookup when needed
+-                CompletableFuture<Void> running = pending.get(key);
++                CompletableFuture<Boolean> running = pending.get(key);
+                 if (running != null) {
+                     all.add(running);
+                 }
+@@ -183,7 +181,7 @@ public final class SkinFaces implements FaceSource {
+ 
+     @Override
+     public void whenLoaded(Set<String> who, Runnable then) {
+-        // one redraw per finished face is enough: the next drawing asks for the rest again
++        // The observer schedules any player work on its own entity scheduler.
+         Runnable once = new Runnable() {
+             private boolean done;
+ 
+@@ -197,31 +195,57 @@ public final class SkinFaces implements FaceSource {
+         };
+         for (String w : who) {
+             String key = FaceSource.key(w);
+-            if (faces.containsKey(key)) {
+-                Bukkit.getScheduler().runTask(plugin, once);
++            CompletableFuture<Boolean> lookup = pending.get(key);
++            if (lookup != null) {
++                lookup.thenAccept(found -> {
++                    if (found && plugin.isEnabled()) {
++                        once.run();
++                    }
++                });
++            } else if (faces.containsKey(key)) {
++                once.run();
+                 return;
+             }
+-            waiting.computeIfAbsent(key, k -> new ArrayList<>()).add(once);
+         }
+     }
+ 
+     private void start(String key, String who) {
+-        if (!loading.add(key)) {
++        if (pending.putIfAbsent(key, new CompletableFuture<>()) != null) {
+             return;
+         }
+-        pending.put(key, new CompletableFuture<>());
+-        PlayerProfile profile;
+-        String name;
++        UUID id = parseUuid(who);
++        Player online = id != null ? Bukkit.getPlayer(id) : Bukkit.getPlayerExact(who);
++        if (online != null) {
++            var scheduled = online.getScheduler().run(plugin, task -> captureOnline(key, who, online),
++                () -> done(key, null));
++            if (scheduled == null) {
++                Bukkit.getAsyncScheduler().runNow(plugin, task -> lookupOffline(key, who, id));
++            }
++        } else {
++            Bukkit.getAsyncScheduler().runNow(plugin, task -> lookupOffline(key, who, id));
++        }
++    }
++
++    private void captureOnline(String key, String who, Player player) {
+         try {
+-            UUID id = parseUuid(who);
+-            Player online = id != null ? Bukkit.getPlayer(id) : Bukkit.getPlayerExact(who);
+-            name = online != null ? online.getName() : id != null ? Bukkit.getOfflinePlayer(id).getName() : who;
+-            profile = online != null ? online.getPlayerProfile()
+-                : id != null ? Bukkit.createProfile(id) : Bukkit.createProfile(who);
++            PlayerProfile profile = player.getPlayerProfile();
++            String name = player.getName();
++            Bukkit.getAsyncScheduler().runNow(plugin, task -> download(key, who, name, profile));
+         } catch (RuntimeException e) {
+             done(key, null);
+-            return;
+         }
++    }
++
++    private void lookupOffline(String key, String who, @Nullable UUID id) {
++        try {
++            String name = id == null ? who : Bukkit.getOfflinePlayer(id).getName();
++            download(key, who, name, id == null ? Bukkit.createProfile(who) : Bukkit.createProfile(id));
++        } catch (RuntimeException e) {
++            done(key, null);
++        }
++    }
++
++    private void download(String key, String who, @Nullable String name, PlayerProfile profile) {
+         CompletableFuture<PlayerProfile> complete = profile.hasTextures()
+             ? CompletableFuture.completedFuture(profile) : profile.update();
+         complete
+@@ -264,24 +288,19 @@ public final class SkinFaces implements FaceSource {
+     }
+ 
+     private void done(String key, int @Nullable [] face) {
+-        loading.remove(key);
+-        CompletableFuture<Void> ended = pending.remove(key);
+         if (face != null) {
+             faces.put(key, face);
+             fetched.put(key, System.currentTimeMillis());
+             failed.remove(key);
+-            if (cacheFile != null) {
+-                writeCache();
++            if (cacheFile != null && plugin.isEnabled()) {
++                Bukkit.getAsyncScheduler().runNow(plugin, task -> writeCache());
+             }
+         } else {
+             failed.put(key, System.currentTimeMillis());
+         }
+-        List<Runnable> then = waiting.remove(key);
+-        if (then != null && face != null && plugin.isEnabled()) {
+-            Bukkit.getScheduler().runTask(plugin, () -> then.forEach(Runnable::run));
+-        }
++        CompletableFuture<Boolean> ended = pending.remove(key);
+         if (ended != null) {
+-            ended.complete(null);
++            ended.complete(face != null);
+         }
+     }
+ 
+diff --git a/src/main/java/de/flyingfinger/glyphwork/menu/Actions.java b/src/main/java/de/flyingfinger/glyphwork/menu/Actions.java
+index 94031e2..8354835 100644
+--- a/src/main/java/de/flyingfinger/glyphwork/menu/Actions.java
++++ b/src/main/java/de/flyingfinger/glyphwork/menu/Actions.java
+@@ -112,7 +112,12 @@ final class Actions {
+             }
+             case "console" -> {
+                 String cmd = stripSlash(require(arg, at, key, "a command"));
+-                yield go((c, in, r) -> Bukkit.dispatchCommand(Bukkit.getConsoleSender(), vars.fillPlain(c, cmd, r.item, in)));
++                yield go((c, in, r) -> {
++                    MenuTriggers triggers = MenuTriggers.active();
++                    if (triggers != null) {
++                        triggers.dispatchConsole(vars.fillPlain(c, cmd, r.item, in));
++                    }
++                });
+             }
+             case "message" -> {
+                 String msg = require(arg, at, key, "a text");
+diff --git a/src/main/java/de/flyingfinger/glyphwork/menu/MenuCommands.java b/src/main/java/de/flyingfinger/glyphwork/menu/MenuCommands.java
+index 28fabbe..5e192d1 100644
+--- a/src/main/java/de/flyingfinger/glyphwork/menu/MenuCommands.java
++++ b/src/main/java/de/flyingfinger/glyphwork/menu/MenuCommands.java
+@@ -1,6 +1,7 @@
+ package de.flyingfinger.glyphwork.menu;
+ 
+ import org.bukkit.Bukkit;
++import de.flyingfinger.glyphwork.core.PlayerTasks;
+ import org.bukkit.command.Command;
+ import org.bukkit.command.CommandMap;
+ import org.bukkit.command.CommandSender;
+@@ -107,16 +108,15 @@ public final class MenuCommands {
+      */
+     public void updateCommands() {
+         if (!plugin.isEnabled()) {
+-            Bukkit.getOnlinePlayers().forEach(Player::updateCommands);
+             return;
+         }
+         if (updatePending) {
+             return;
+         }
+         updatePending = true;
+-        Bukkit.getScheduler().runTask(plugin, () -> {
++        Bukkit.getGlobalRegionScheduler().run(plugin, task -> {
+             updatePending = false;
+-            Bukkit.getOnlinePlayers().forEach(Player::updateCommands);
++            Bukkit.getOnlinePlayers().forEach(player -> PlayerTasks.next(plugin, player, player::updateCommands));
+         });
+     }
+ }
+diff --git a/src/main/java/de/flyingfinger/glyphwork/menu/MenuTriggers.java b/src/main/java/de/flyingfinger/glyphwork/menu/MenuTriggers.java
+index 9b088d9..af4f891 100644
+--- a/src/main/java/de/flyingfinger/glyphwork/menu/MenuTriggers.java
++++ b/src/main/java/de/flyingfinger/glyphwork/menu/MenuTriggers.java
+@@ -21,10 +21,11 @@ import org.bukkit.inventory.PlayerInventory;
+ import org.bukkit.inventory.meta.ItemMeta;
+ import org.bukkit.persistence.PersistentDataType;
+ import org.bukkit.plugin.Plugin;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
++import de.flyingfinger.glyphwork.core.PlayerTasks;
+ import org.jspecify.annotations.Nullable;
+ 
+-import java.util.HashMap;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.HashSet;
+ import java.util.Map;
+ import java.util.Set;
+@@ -49,12 +50,12 @@ public final class MenuTriggers implements Listener {
+     private final Predicate<Player> waitsForPack;
+     private final NamespacedKey key;
+     /** Players whose join menu waits for the pack to finish loading (with a timeout). */
+-    private final Map<UUID, BukkitTask> waiting = new HashMap<>();
+-    private final Set<UUID> firstJoin = new HashSet<>();
+-    private final Set<String> warned = new HashSet<>();
++    private final Map<UUID, ScheduledTask> waiting = new ConcurrentHashMap<>();
++    private final Set<UUID> firstJoin = ConcurrentHashMap.newKeySet();
++    private final Set<String> warned = ConcurrentHashMap.newKeySet();
+     /** Kept menu items a player had when dying; given back on respawn. */
+-    private final Map<UUID, java.util.List<ItemStack>> kept = new HashMap<>();
+-    private static @Nullable MenuTriggers active;
++    private final Map<UUID, java.util.List<ItemStack>> kept = new ConcurrentHashMap<>();
++    private static volatile @Nullable MenuTriggers active;
+ 
+     /** The triggers of the running plugin (for the give-item action), or null. */
+     public static @Nullable MenuTriggers active() {
+@@ -74,6 +75,10 @@ public final class MenuTriggers implements Listener {
+         active = this;
+     }
+ 
++    void dispatchConsole(String command) {
++        Bukkit.getGlobalRegionScheduler().run(plugin, task -> Bukkit.dispatchCommand(Bukkit.getConsoleSender(), command));
++    }
++
+     // ------------------------------------------------------------------ join
+ 
+     @EventHandler(priority = EventPriority.MONITOR)
+@@ -88,18 +93,21 @@ public final class MenuTriggers implements Listener {
+         }
+         if (waitsForPack.test(p)) {
+             // opened by packDone(); the timeout covers clients that never answer
+-            waiting.put(p.getUniqueId(), Bukkit.getScheduler().runTaskLater(plugin, () -> openJoin(p), 20 * 30));
++            ScheduledTask task = p.getScheduler().runDelayed(plugin, scheduled -> openJoin(p), null, 20 * 30);
++            if (task != null) {
++                waiting.put(p.getUniqueId(), task);
++            }
+         } else {
+-            Bukkit.getScheduler().runTaskLater(plugin, () -> openJoin(p), 20);
++            p.getScheduler().runDelayed(plugin, task -> openJoin(p), null, 20);
+         }
+     }
+ 
+     /** The pack of a player finished (loaded, declined or failed): now the join menu can open. */
+     public void packDone(Player p) {
+-        BukkitTask t = waiting.remove(p.getUniqueId());
++        ScheduledTask t = waiting.remove(p.getUniqueId());
+         if (t != null) {
+             t.cancel();
+-            Bukkit.getScheduler().runTaskLater(plugin, () -> openJoin(p), 10);
++            p.getScheduler().runDelayed(plugin, task -> openJoin(p), null, 10);
+         }
+     }
+ 
+@@ -128,7 +136,7 @@ public final class MenuTriggers implements Listener {
+ 
+     @EventHandler
+     public void onQuit(PlayerQuitEvent event) {
+-        BukkitTask t = waiting.remove(event.getPlayer().getUniqueId());
++        ScheduledTask t = waiting.remove(event.getPlayer().getUniqueId());
+         if (t != null) {
+             t.cancel();
+         }
+@@ -198,7 +206,7 @@ public final class MenuTriggers implements Listener {
+         Player p = event.getPlayer();
+         java.util.List<ItemStack> back = kept.remove(p.getUniqueId());
+         if (back != null) {
+-            Bukkit.getScheduler().runTask(plugin, () -> back.forEach(i -> place(p, i, slotOf(i))));
++            PlayerTasks.next(plugin, p, () -> back.forEach(i -> place(p, i, slotOf(i))));
+         }
+     }
+ 
+@@ -209,7 +217,7 @@ public final class MenuTriggers implements Listener {
+ 
+     /** After a reload: everyone online gets the items of new menus that hand theirs out on every join. */
+     public void giveAll() {
+-        Bukkit.getOnlinePlayers().forEach(p -> giveItems(p, false));
++        Bukkit.getOnlinePlayers().forEach(p -> PlayerTasks.next(plugin, p, () -> giveItems(p, false)));
+     }
+ 
+     /** Gives the player the items of all menus that hand theirs out now (join; first on a first join). */
+diff --git a/src/main/java/de/flyingfinger/glyphwork/menu/Menus.java b/src/main/java/de/flyingfinger/glyphwork/menu/Menus.java
+index 5c577b3..dbea431 100644
+--- a/src/main/java/de/flyingfinger/glyphwork/menu/Menus.java
++++ b/src/main/java/de/flyingfinger/glyphwork/menu/Menus.java
+@@ -560,7 +560,7 @@ public final class Menus {
+     }
+ 
+     /** Cooldown keys and their times over all menus (a hint when one key has different times). */
+-    private final Map<String, Long> cooldownTimes = new java.util.HashMap<>();
++    private final Map<String, Long> cooldownTimes = new java.util.concurrent.ConcurrentHashMap<>();
+     private final List<String> warnings = new ArrayList<>();
+ 
+     /** Hints that do not stop a menu from loading. */
+diff --git a/src/main/java/de/flyingfinger/glyphwork/menu/Sources.java b/src/main/java/de/flyingfinger/glyphwork/menu/Sources.java
+index e9f1728..7dc0868 100644
+--- a/src/main/java/de/flyingfinger/glyphwork/menu/Sources.java
++++ b/src/main/java/de/flyingfinger/glyphwork/menu/Sources.java
+@@ -6,7 +6,6 @@ import org.bukkit.entity.Player;
+ 
+ import java.util.ArrayList;
+ import java.util.Comparator;
+-import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+@@ -22,54 +21,73 @@ public final class Sources {
+         "online-players", Set.of("", "name", "world", "uuid", "icon", "head"),
+         "worlds", Set.of("", "name", "players", "environment", "icon"));
+ 
++    private record Online(Player owner, String name, String world) {
++    }
++
++    private static final Map<java.util.UUID, Online> ONLINE = new java.util.concurrent.ConcurrentHashMap<>();
++    private static volatile List<Map<String, String>> worlds = List.of();
++
+     private Sources() {
+     }
+ 
+-    /** Reads the server (main thread). */
+-    public static List<Map<String, String>> fetch(String source) {
+-        if (Bukkit.getServer() == null) {
+-            return List.of();
+-        }
+-        List<Map<String, String>> out = new ArrayList<>();
+-        switch (source) {
+-            case "online-players" -> {
+-                List<Player> players = new ArrayList<>(Bukkit.getOnlinePlayers());
+-                players.sort(Comparator.comparing(p -> p.getName().toLowerCase()));
+-                for (Player p : players) {
+-                    Map<String, String> m = new LinkedHashMap<>();
+-                    m.put("", p.getName());
+-                    m.put("name", p.getName());
+-                    m.put("world", p.getWorld().getName());
+-                    m.put("uuid", p.getUniqueId().toString());
+-                    // the player's head (8 x 8 px, see icon "head:"); the uuid lets the skin come from the server
+-                    m.put("icon", "head:" + p.getUniqueId());
+-                    m.put("head", "head:" + p.getUniqueId());
+-                    out.add(m);
+-                }
++    public static void start(org.bukkit.plugin.Plugin plugin) {
++        ONLINE.clear();
++        worlds = List.of();
++        Bukkit.getGlobalRegionScheduler().runAtFixedRate(plugin, task -> {
++            for (Player player : Bukkit.getOnlinePlayers()) {
++                de.flyingfinger.glyphwork.core.PlayerTasks.next(plugin, player, () -> capture(player));
+             }
+-            case "worlds" -> {
+-                for (World w : Bukkit.getWorlds()) {
+-                    Map<String, String> m = new LinkedHashMap<>();
+-                    m.put("", w.getName());
+-                    m.put("name", w.getName());
+-                    m.put("players", String.valueOf(w.getPlayers().size()));
+-                    String env = switch (w.getEnvironment()) {
+-                        case NETHER -> "nether";
+-                        case THE_END -> "the_end";
+-                        default -> "normal";
+-                    };
+-                    m.put("environment", env);
+-                    m.put("icon", switch (env) {
+-                        case "nether" -> "netherrack";
+-                        case "the_end" -> "end_stone";
+-                        default -> "grass_block";
+-                    });
+-                    out.add(m);
+-                }
++            var counts = new java.util.HashMap<String, Integer>();
++            for (Online player : ONLINE.values()) {
++                counts.merge(player.world(), 1, Integer::sum);
+             }
+-            default -> {
++            List<Map<String, String>> entries = new ArrayList<>();
++            for (World world : Bukkit.getWorlds()) {
++                String name = world.getName();
++                String environment = switch (world.getEnvironment()) {
++                    case NETHER -> "nether";
++                    case THE_END -> "the_end";
++                    default -> "normal";
++                };
++                String icon = switch (environment) {
++                    case "nether" -> "netherrack";
++                    case "the_end" -> "end_stone";
++                    default -> "grass_block";
++                };
++                entries.add(Map.of("", name, "name", name, "players", String.valueOf(counts.getOrDefault(name, 0)),
++                    "environment", environment, "icon", icon));
+             }
++            worlds = List.copyOf(entries);
++        }, 1, 20);
++    }
++
++    public static void capture(Player player) {
++        if (player.isOnline()) {
++            ONLINE.put(player.getUniqueId(), new Online(player, player.getName(), player.getWorld().getName()));
+         }
+-        return out;
++    }
++
++    public static void forget(Player player) {
++        ONLINE.computeIfPresent(player.getUniqueId(), (id, previous) -> previous.owner() == player ? null : previous);
++    }
++
++    public static void clear() {
++        ONLINE.clear();
++        worlds = List.of();
++    }
++
++    public static List<Map<String, String>> fetch(String source) {
++        return switch (source) {
++            case "online-players" -> ONLINE.values().stream()
++                .sorted(Comparator.comparing(Online::name, String.CASE_INSENSITIVE_ORDER))
++                .map(player -> {
++                    String id = player.owner().getUniqueId().toString();
++                    String head = "head:" + id;
++                    return Map.of("", player.name(), "name", player.name(), "world", player.world(),
++                        "uuid", id, "icon", head, "head", head);
++                }).toList();
++            case "worlds" -> worlds;
++            default -> List.of();
++        };
+     }
+ }
+diff --git a/src/main/java/de/flyingfinger/glyphwork/pack/PackService.java b/src/main/java/de/flyingfinger/glyphwork/pack/PackService.java
+index 7e038dd..de4bb94 100644
+--- a/src/main/java/de/flyingfinger/glyphwork/pack/PackService.java
++++ b/src/main/java/de/flyingfinger/glyphwork/pack/PackService.java
+@@ -6,6 +6,7 @@ import net.kyori.adventure.resource.ResourcePackInfo;
+ import net.kyori.adventure.resource.ResourcePackRequest;
+ import net.kyori.adventure.text.Component;
+ import org.bukkit.Bukkit;
++import de.flyingfinger.glyphwork.core.PlayerTasks;
+ import org.bukkit.entity.Player;
+ import org.bukkit.event.player.PlayerResourcePackStatusEvent.Status;
+ import org.bukkit.plugin.Plugin;
+@@ -36,8 +37,11 @@ public final class PackService {
+     private final java.util.Set<UUID> serverPack = ConcurrentHashMap.newKeySet();
+     private @Nullable PackServer server;
+     private String serverKey = "";
+-    private Settings settings;
+-    private String sha1 = "";
++    private record Published(Settings settings, String sha1) {
++    }
++
++    private volatile Published published;
++    private boolean stopped;
+ 
+     public PackService(Plugin plugin) {
+         this.plugin = plugin;
+@@ -49,7 +53,10 @@ public final class PackService {
+      *
+      * @return true if the hash changed (players need the new pack)
+      */
+-    public boolean publish(Settings s, byte[] zip, String newSha1) throws IOException {
++    public synchronized boolean publish(Settings s, byte[] zip, String newSha1) throws IOException {
++        if (stopped) {
++            throw new IOException("Glyphwork pack service has stopped");
++        }
+         Files.createDirectories(dir);
+         Files.write(dir.resolve("latest.zip"), zip);
+         if (s.provided()) {
+@@ -69,9 +76,9 @@ public final class PackService {
+             }
+             server.publish(zip, newSha1);
+         }
+-        boolean changed = !newSha1.equals(sha1);
+-        this.settings = s;
+-        this.sha1 = newSha1;
++        Published previous = published;
++        boolean changed = previous == null || !newSha1.equals(previous.sha1());
++        published = new Published(s, newSha1);
+         return changed;
+     }
+ 
+@@ -98,32 +105,35 @@ public final class PackService {
+         }
+     }
+ 
+-    public void stop() {
++    public synchronized void stop() {
++        stopped = true;
+         stopServer();
+     }
+ 
+     public String sha1() {
+-        return sha1;
++        return published.sha1();
+     }
+ 
+     public String url() {
+-        return settings.url(sha1);
++        Published pack = published;
++        return pack.settings().url(pack.sha1());
+     }
+ 
+     public boolean external() {
+-        return settings.external();
++        return published.settings().external();
+     }
+ 
+     public void send(Player player) {
+-        if (settings != null && settings.provided()) {
++        Published pack = published;
++        if (pack == null || pack.settings().provided()) {
+             return;                                 // the server or proxy sends the pack with the Glyphwork part
+         }
+         if (de.flyingfinger.glyphwork.core.Bedrock.is(player)) {
+             return;                                 // Bedrock cannot load Java packs; it gets the plain dialog
+         }
+         player.sendResourcePacks(ResourcePackRequest.resourcePackRequest()
+-            .packs(ResourcePackInfo.resourcePackInfo(PACK_ID, URI.create(url()), sha1))
+-            .required(settings.required())
++            .packs(ResourcePackInfo.resourcePackInfo(PACK_ID, URI.create(pack.settings().url(pack.sha1())), pack.sha1()))
++            .required(pack.settings().required())
+             .prompt(de.flyingfinger.glyphwork.core.Messages.active().get(player, "pack.prompt"))
+             .replace(false)
+             .build());
+@@ -133,9 +143,12 @@ public final class PackService {
+     public int sendToAll() {
+         int n = 0;
+         for (Player p : Bukkit.getOnlinePlayers()) {
+-            status.remove(p.getUniqueId());
+-            send(p);
+-            n++;
++            if (PlayerTasks.next(plugin, p, () -> {
++                status.remove(p.getUniqueId());
++                send(p);
++            })) {
++                n++;
++            }
+         }
+         return n;
+     }
+@@ -149,6 +162,8 @@ public final class PackService {
+     }
+ 
+     public boolean hasPack(Player player) {
++        Published pack = published;
++        Settings settings = pack == null ? null : pack.settings();
+         if (settings != null && settings.provided()) {
+             // the Glyphwork part comes with the server's or proxy's pack
+             return settings.providedAlways() || hasServerPack(player);
+@@ -185,6 +200,8 @@ public final class PackService {
+     }
+ 
+     public boolean hasServerPack(Player player) {
++        Published pack = published;
++        Settings settings = pack == null ? null : pack.settings();
+         if (settings != null && settings.provided() && settings.providedAlways()) {
+             return true;                            // a pack everyone has (e.g. required on the proxy)
+         }
+diff --git a/src/main/java/de/flyingfinger/glyphwork/render/LineBuilder.java b/src/main/java/de/flyingfinger/glyphwork/render/LineBuilder.java
+index f49934d..a9d3a3d 100644
+--- a/src/main/java/de/flyingfinger/glyphwork/render/LineBuilder.java
++++ b/src/main/java/de/flyingfinger/glyphwork/render/LineBuilder.java
+@@ -36,6 +36,13 @@ import java.util.TreeMap;
+  * block clicks on glyphs below them.
+  */
+ public final class LineBuilder {
++    boolean iconsThisPass = true;
++    boolean packIconsThisPass = true;
++    final java.util.Set<String> missingFaces = new java.util.HashSet<>();
++
++    public java.util.Set<String> missingFaces() {
++        return java.util.Set.copyOf(missingFaces);
++    }
+ 
+     private TextFont text;
+     private final int maxHeight;
+diff --git a/src/main/java/de/flyingfinger/glyphwork/render/SceneRenderer.java b/src/main/java/de/flyingfinger/glyphwork/render/SceneRenderer.java
+index f6aa18c..9a11403 100644
+--- a/src/main/java/de/flyingfinger/glyphwork/render/SceneRenderer.java
++++ b/src/main/java/de/flyingfinger/glyphwork/render/SceneRenderer.java
+@@ -147,7 +147,6 @@ public final class SceneRenderer {
+     private de.flyingfinger.glyphwork.font.@Nullable SquareSheets squares;
+     private @Nullable FaceSource faces;
+     /** Faces asked for in the current pass that are still loading. */
+-    private final java.util.Set<String> missingFaces = new java.util.HashSet<>();
+ 
+     public SceneRenderer bigHeads(de.flyingfinger.glyphwork.font.SquareSheets squares, FaceSource faces) {
+         this.squares = squares;
+@@ -159,13 +158,6 @@ public final class SceneRenderer {
+         return faces;
+     }
+ 
+-    /** Faces the last render could not draw yet (still loading); empties the set. */
+-    public java.util.Set<String> takeMissingFaces() {
+-        java.util.Set<String> s = java.util.Set.copyOf(missingFaces);
+-        missingFaces.clear();
+-        return s;
+-    }
+-
+     /**
+      * A face of {@code size} px (8..32) with its top-left at (x, y), painted from the skin. While
+      * the skin loads (or without skins), the client's 8 x 8 head stands in, centered.
+@@ -175,7 +167,7 @@ public final class SceneRenderer {
+         int[] face = squares == null || faces == null ? null : faces.face(who);
+         if (face == null) {
+             if (faces != null) {
+-                missingFaces.add(who);
++                line.missingFaces.add(who);
+             }
+             Component small = headOf("head:" + who);
+             if (small != null) {
+@@ -203,10 +195,8 @@ public final class SceneRenderer {
+     }
+ 
+     /** Whether the viewer has the server's pack, so icons of its own textures can be drawn. */
+-    private boolean packIconsThisPass = true;
+ 
+     /** Whether icons are drawn in the current pass (renders run on the main thread, one at a time). */
+-    private boolean iconsThisPass = true;
+ 
+ /**
+      * @param showIcons     false: no item icons; grid cells without a label show a short item name
+@@ -214,14 +204,13 @@ public final class SceneRenderer {
+      *                      textures are left out (the client would draw boxes for them)
+      */
+     public LineBuilder render(Scene scene, View view, Binder binder, boolean showIcons, boolean packTextures) {
+-        missingFaces.clear();
+-        iconsThisPass = showIcons;
+-        packIconsThisPass = packTextures;
+         if (scene.height() > maxHeight) {
+             warnOnce(scene.id() + ":height", "Scene " + scene.id() + " is " + scene.height()
+                 + " px high, the pack covers " + maxHeight + " px (raise max-height in config.yml for scenes of plugins)");
+         }
+         LineBuilder line = new LineBuilder(text, maxHeight);
++        line.iconsThisPass = showIcons;
++        line.packIconsThisPass = packTextures;
+         if (scene.font() != null && !scene.font().isBlank()) {
+             line.font(font(scene.font()));
+         }
+@@ -405,7 +394,7 @@ public final class SceneRenderer {
+     }
+ 
+     /** Elements already reported by {@link #headShift}. */
+-    private final java.util.Set<String> hinted = new java.util.HashSet<>();
++    private final java.util.Set<String> hinted = ConcurrentHashMap.newKeySet();
+ 
+     static boolean isHead(@Nullable String item) {
+         return item != null && item.regionMatches(true, 0, "head:", 0, 5);
+@@ -426,7 +415,7 @@ public final class SceneRenderer {
+             // heads come from the client, not from the pack: shown in every display mode
+             return head(line, item, x + (IconCatalog.SIZE - LineBuilder.HEAD) / 2, y + IconCatalog.SIZE / 2) != null;
+         }
+-        if (item == null || item.isBlank() || !iconsThisPass) {
++        if (item == null || item.isBlank() || !line.iconsThisPass) {
+             return false;
+         }
+         if (icons == null) {
+@@ -439,7 +428,7 @@ public final class SceneRenderer {
+                 + " like heads, chests, beds, banners)");
+             return false;
+         }
+-        if (!packIconsThisPass && layers.stream().anyMatch(l -> l.texture().fromPack())) {
++        if (!line.packIconsThisPass && layers.stream().anyMatch(l -> l.texture().fromPack())) {
+             return false;
+         }
+         line.icon(layers, x, y, tint);
+diff --git a/src/main/resources/plugin.yml b/src/main/resources/plugin.yml
+index f88817c..880b573 100644
+--- a/src/main/resources/plugin.yml
++++ b/src/main/resources/plugin.yml
+@@ -1,7 +1,8 @@
+ name: Glyphwork
+ version: '${version}'
+ main: de.flyingfinger.glyphwork.GlyphworkPlugin
+-api-version: '26.1'
++api-version: '26.3'
++folia-supported: true
+ description: Clickable font-based GUIs inside vanilla dialogs
+ author: flyingfinger1
+ softdepend: [PlaceholderAPI, floodgate, Geyser-Spigot]
+diff --git a/src/test/java/de/flyingfinger/glyphwork/BigHeadTest.java b/src/test/java/de/flyingfinger/glyphwork/BigHeadTest.java
+index ed0ecd9..b5953f1 100644
+--- a/src/test/java/de/flyingfinger/glyphwork/BigHeadTest.java
++++ b/src/test/java/de/flyingfinger/glyphwork/BigHeadTest.java
+@@ -74,8 +74,16 @@ class BigHeadTest {
+         @Override public void prompt(Component title, String initial, Consumer<String> onSubmit) { }
+     }
+ 
++    private de.flyingfinger.glyphwork.render.LineBuilder render(Scene scene) {
++        return renderer.render(scene, new TestClick(scene), (name, action) -> ClickEvent.runCommand(name));
++    }
++
+     private Layout layout(Scene s) {
+-        Component msg = renderer.render(s, new TestClick(s), (name, action) -> ClickEvent.runCommand(name)).build(s.height());
++        return layout(s, render(s));
++    }
++
++    private Layout layout(Scene s, de.flyingfinger.glyphwork.render.LineBuilder lines) {
++        Component msg = lines.build(s.height());
+         List<Sheet> sheets = new ArrayList<>(theme.sheets());
+         sheets.add(hit);
+         sheets.add(squares.sheet());
+@@ -97,7 +105,8 @@ class BigHeadTest {
+     @Test
+     void headIsPaintedPixelByPixelAtAnyPosition() {
+         Scene s = Scene.builder("t", 120, 80).add(Head.of(10, 21, "Steve").size(32)).build();
+-        List<int[]> sq = squares(layout(s));
++        var lines = render(s);
++        List<int[]> sq = squares(layout(s, lines));
+         assertEquals(64, sq.size());
+         int[] f = steve();
+         for (int i = 0; i < 64; i++) {
+@@ -106,17 +115,29 @@ class BigHeadTest {
+             assertEquals(21 + (i / 8) * 4, q[1]);          // y = 21: off the 9 px grid, no shift
+             assertEquals(f[i] & 0xFFFFFF, q[2]);
+         }
+-        assertTrue(renderer.takeMissingFaces().isEmpty());
++        assertTrue(lines.missingFaces().isEmpty());
+     }
+ 
+     @Test
+     void missingFaceShowsTheSmallHeadAndIsReported() {
+         Scene s = Scene.builder("t", 120, 80).add(Head.of(10, 20, "Alex").size(16)).build();
+-        Layout l = layout(s);
++        var lines = render(s);
++        Layout l = layout(s, lines);
+         assertEquals(0, squares(l).size());
+         assertEquals(1, l.heads.size());                     // the client's 8 x 8 head stands in
+-        assertEquals(Set.of("Alex"), renderer.takeMissingFaces());
+-        assertTrue(renderer.takeMissingFaces().isEmpty());
++        assertEquals(Set.of("Alex"), lines.missingFaces());
++    }
++
++    @Test
++    void headLookupsBelongToTheDrawing() throws Exception {
++        Scene alex = Scene.builder("alex", 120, 80).add(Head.of(10, 20, "Alex").size(16)).build();
++        Scene steve = Scene.builder("steve", 120, 80).add(Head.of(10, 20, "Steve").size(16)).build();
++        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
++            var first = workers.submit(() -> render(alex));
++            var second = workers.submit(() -> render(steve));
++            assertEquals(Set.of("Alex"), first.get().missingFaces());
++            assertTrue(second.get().missingFaces().isEmpty());
++        }
+     }
+ 
+     @Test

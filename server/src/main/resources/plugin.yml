@@ -1,0 +1,15 @@
+name: GlyphworkExtension
+version: '${version}'
+main: io.github.glyphworkextension.server.GlyphworkExtensionPlugin
+api-version: '26.3'
+folia-supported: true
+depend: [Glyphwork]
+commands:
+  glyphworkext:
+    description: Open the Glyphwork compatibility test or show the resource pack status
+    usage: /glyphworkext <test|animation|input|state|update|status|debug>
+    permission: glyphworkext.test
+permissions:
+  glyphworkext.test:
+    description: Run Glyphwork compatibility checks
+    default: op
